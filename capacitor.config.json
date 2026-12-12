@@ -1,0 +1,6 @@
+{
+  "appId": "chat.jianxin.relay",
+  "appName": "间信",
+  "webDir": "dist",
+  "plugins": { "Keyboard": { "resize": "native" } }
+}

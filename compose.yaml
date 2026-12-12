@@ -1,0 +1,30 @@
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    environment:
+      PUBLIC_URL: https://${CHAT_DOMAIN:?set CHAT_DOMAIN in .env}
+      NTFY_URL: ${NTFY_URL:-}
+      BARK_URL: ${BARK_URL:-}
+    volumes:
+      - relay_data:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      CHAT_DOMAIN: ${CHAT_DOMAIN:?set CHAT_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - relay
+volumes:
+  relay_data:
+  caddy_data:
+  caddy_config:
