@@ -57,8 +57,16 @@ import Manage from './Manage.vue'
 import RoomActions from './RoomActions.vue'
 import Topology from './Topology.vue'
 import Avatar from './Avatar.vue'
+import ImageViewer from './ImageViewer.vue'
 import AvatarEditor from './AvatarEditor.vue'
 const RichText = defineAsyncComponent(() => import('./RichText.vue'))
+const preview = ref('')
+const mobileInput =
+  Capacitor.isNativePlatform() ||
+  (!desktop &&
+    (navigator.userAgentData?.mobile ||
+      /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+      window.matchMedia('(pointer: coarse)').matches))
 const selected = ref('p10000'),
   search = ref(''),
   filter = ref('全部'),
@@ -78,6 +86,9 @@ const pane = ref(null),
   uploader = ref(null),
   toast = ref(''),
   scrolledAway = ref(false)
+watch([selected, entered], () => {
+  preview.value = ''
+})
 const drafts = new Map()
 let toastTimer, pressTimer, cleanupKeyboard
 const current = computed(() => model.value.rooms.find((r) => r.id === selected.value))
@@ -127,7 +138,7 @@ function historicalName(id, messageId) {
   if (id === model.value.userId) return profile.value.nickname
   return retiredOwner(id, messageId)?.name || agent(id)?.name || String(id)
 }
-function preview(m) {
+function messagePreview(m) {
   if (!m) return '还没有消息'
   if (m.recalled) return '消息已撤回'
   return m.segments
@@ -307,6 +318,7 @@ async function decide(m, index, decision) {
   }
 }
 function keydown(e) {
+  if (mobileInput) return
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault()
     submit()
@@ -320,6 +332,7 @@ function closeOverlays(e) {
   if (!e.target.closest('.menu-wrap')) menu.value = ''
 }
 function esc(e) {
+  if (preview.value) return
   if (e.key === 'Escape') {
     if (dialog.value) dialog.value = ''
     else if (menu.value) menu.value = ''
@@ -441,7 +454,7 @@ onBeforeUnmount(() => {
               <b>{{ r.name }}</b>
               <time v-if="recent.get(r.id)">{{ time(recent.get(r.id).time) }}</time>
             </span>
-            <small>{{ preview(recent.get(r.id)) }}</small>
+            <small>{{ messagePreview(recent.get(r.id)) }}</small>
           </span>
         </button>
         <p v-if="!roomList.length" class="empty-list">
@@ -568,11 +581,11 @@ onBeforeUnmount(() => {
                     <span v-else-if="s.type === 'at'" class="mention">
                       @{{ historicalName(Number(s.data.qq), m.id) }}
                     </span>
-                    <a
+                    <button
                       v-else-if="s.type === 'image' && href(s.data.url || s.data.file)"
-                      :href="href(s.data.url || s.data.file)"
-                      target="_blank"
-                      rel="noopener noreferrer"
+                      class="thumbnail"
+                      aria-label="查看大图"
+                      @click="preview = href(s.data.url || s.data.file)"
                     >
                       <img
                         class="chat-image"
@@ -581,7 +594,7 @@ onBeforeUnmount(() => {
                         alt="聊天图片"
                         @load="!scrolledAway && scrollEnd()"
                       />
-                    </a>
+                    </button>
                     <a
                       v-else-if="
                         ['file', 'video', 'record'].includes(s.type) &&
@@ -671,6 +684,7 @@ onBeforeUnmount(() => {
                 : '发消息给' + current.name + '…'
             "
             aria-label="消息内容"
+            :enterkeyhint="mobileInput ? 'enter' : undefined"
             @keydown="keydown"
           />
           <div class="compose-tools">
@@ -701,7 +715,7 @@ onBeforeUnmount(() => {
             </div>
             <small v-if="uploading">正在上传…</small>
             <div class="grow" />
-            <span class="enter-hint">Enter 发送</span>
+            <span v-if="!mobileInput" class="enter-hint">Enter 发送</span>
             <button
               class="send"
               aria-label="发送消息"
@@ -817,6 +831,7 @@ onBeforeUnmount(() => {
       </div>
     </aside>
   </main>
+  <ImageViewer v-if="preview && entered" :src="preview" @close="preview = ''" />
   <RoomActions
     v-if="dialog === 'members' || dialog === 'delete'"
     :key="dialog + edit.instance"
