@@ -1,8 +1,6 @@
 <script setup>
 import { onMounted, onBeforeUnmount, ref } from 'vue'
 import { X, Minus, Plus } from 'lucide-vue-next'
-import { App } from '@capacitor/app'
-import { Capacitor } from '@capacitor/core'
 defineProps({ src: String })
 const emit = defineEmits(['close'])
 const viewer = ref(null),
@@ -12,7 +10,6 @@ const scale = ref(1),
   x = ref(0),
   y = ref(0)
 const pointers = new Map()
-let backListener
 
 function zoom(value, dx = 0, dy = 0) {
   scale.value = Math.max(1, Math.min(value, 6))
@@ -43,12 +40,9 @@ function move(e) {
 onMounted(() => {
   viewer.value.showModal()
   window.addEventListener('resize', reset)
-  if (Capacitor.getPlatform() === 'android')
-    backListener = App.addListener('backButton', () => emit('close'))
 })
 onBeforeUnmount(() => {
   window.removeEventListener('resize', reset)
-  backListener?.then((handle) => handle.remove())
   viewer.value.close()
 })
 </script>

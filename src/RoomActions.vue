@@ -58,7 +58,7 @@ async function change(operation, member) {
       role="dialog"
       aria-modal="true"
       :aria-label="title"
-      @keydown.esc="$emit('close')"
+      @keydown.esc.stop="$emit('close')"
     >
       <button class="icon modal-x" aria-label="关闭" @click="$emit('close')">
         <X :size="19" />

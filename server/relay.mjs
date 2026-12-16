@@ -442,6 +442,13 @@ export function createRelay(base) {
         const r = room(req.room)
         if (!r || (req.instance && req.instance !== r.instance)) throw Error('会话不存在或已变更')
         const segments = segmentsOf(req.segments)
+        for (const segment of segments) {
+          if (segment.type !== 'reply') continue
+          const id = Number(segment.data.id)
+          const source = Number.isSafeInteger(id) && message(id)
+          if (!source || source.room !== r.id || source.id <= r.floor || source.recalled)
+            throw Error('引用的消息不存在或已撤回')
+        }
         if (JSON.stringify(segments).length > 512000) throw Error('消息内容过长')
         const ids =
           r.kind === 'private'

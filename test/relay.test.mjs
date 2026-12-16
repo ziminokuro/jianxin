@@ -190,6 +190,16 @@ test('真实 WebSocket 端到端，包括进程重启后的增量同步', { time
     event.raw_message,
   )
 
+  const quoted = [
+    { type: 'reply', data: { id: String(reply.data.message_id) } },
+    { type: 'text', data: { text: '请解释这句话' } },
+  ]
+  const quote = () => user.call('send', { room: 'p20001', nonce: randomUUID(), segments: quoted })
+  const sent = await quote()
+  const quotedEvent = await p.next((m) => m.message_id === sent.message_id)
+  assert.deepEqual(quotedEvent.message, quoted)
+  assert.equal(quotedEvent.raw_message, '[CQ:reply,id=' + reply.data.message_id + ']请解释这句话')
+
   receiver = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   await once(receiver, 'listening')
   const incoming = new Promise((resolve) =>
@@ -213,6 +223,7 @@ test('真实 WebSocket 端到端，包括进程重启后的增量同步', { time
   const { id: group } = await user.call('group_add', { name: '群聊', members: [20001, 20002] })
   const gid = Number(group.slice(1))
   const groupSend = (segments) => user.call('send', { nonce: randomUUID(), room: group, segments })
+  await assert.rejects(groupSend(quoted), /引用的消息/)
   await groupSend([{ type: 'text', data: { text: '群里留言' } }])
   await groupSend([
     { type: 'at', data: { qq: '20002' } },
@@ -245,6 +256,7 @@ test('真实 WebSocket 端到端，包括进程重启后的增量同步', { time
     user.call('approval', { messageId: approval.data.message_id, index: 0, decision: 'deny' }),
   )
   assert.equal((await action(p, 'delete_msg', { message_id: reply.data.message_id })).status, 'ok')
+  await assert.rejects(quote(), /引用的消息/)
   const forward = await action(q, 'send_group_forward_msg', {
     group_id: gid,
     messages: [{ type: 'node', data: { name: 'A', content: 'B' } }],

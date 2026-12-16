@@ -8,6 +8,36 @@ if (!BOT_TOKEN || !MODEL_NAME || !MODEL_BASE_URL) {
 const api = new URL(MODEL_BASE_URL.replace(/\/$/, '') + '/chat/completions')
 const chats = new Map(),
   queues = new Map()
+// Resolve the OneBot reply only in the conversation that received it.
+const lookups = new Map()
+async function withQuote(ws, event, text) {
+  const id = event.message.find((s) => s.type === 'reply')?.data.id
+  if (!id || ws.readyState !== WebSocket.OPEN) return text
+  const echo = crypto.randomUUID()
+  const original = await new Promise((resolve) => {
+    const finish = (data) => {
+      clearTimeout(timer)
+      lookups.delete(echo)
+      resolve(data)
+    }
+    const timer = setTimeout(finish, 4000)
+    lookups.set(echo, finish)
+    ws.send(JSON.stringify({ action: 'get_msg', params: { message_id: Number(id) }, echo }))
+  })
+  if (
+    !original ||
+    original.message_type !== event.message_type ||
+    original.group_id !== event.group_id ||
+    !Array.isArray(original.message)
+  )
+    return text
+  const excerpt = original.message
+    .filter((s) => s.type !== 'reply')
+    .map((s) => (s.type === 'text' ? s.data.text : '[' + s.type + ']'))
+    .join('')
+    .slice(0, 4000)
+  return '引用的消息（' + original.sender.nickname + '）\n' + excerpt + '\n\n当前消息\n' + text
+}
 async function answer(ws, event, room) {
   const text = event.message
     .filter((s) => s.type === 'text')
@@ -19,7 +49,7 @@ async function answer(ws, event, room) {
   if (!text) reply = '请发送文字，这个示例 Agent 只处理文本消息。'
   else
     try {
-      const messages = [...history, { role: 'user', content: text }]
+      const messages = [...history, { role: 'user', content: await withQuote(ws, event, text) }]
       const res = await fetch(api, {
         method: 'POST',
         signal: AbortSignal.timeout(90000),
@@ -59,6 +89,7 @@ function connect() {
   ws.on('close', () => setTimeout(connect, 3000))
   ws.on('message', (bytes) => {
     const event = JSON.parse(bytes)
+    if (lookups.has(event.echo)) return lookups.get(event.echo)(event.data)
     if (event.status === 'failed') console.error('回复投递失败：', event.message)
     if (event.post_type !== 'message') return
     const room = event.message_type === 'group' ? 'g' + event.group_id : 'p' + event.user_id

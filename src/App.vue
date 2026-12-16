@@ -28,6 +28,7 @@ import {
   AtSign,
   SendHorizontal,
   Braces,
+  Reply,
   CheckCheck,
   Info,
   X,
@@ -36,6 +37,7 @@ import {
   Link2,
 } from 'lucide-vue-next'
 import { Capacitor } from '@capacitor/core'
+import { App as NativeApp } from '@capacitor/app'
 import { Keyboard } from '@capacitor/keyboard'
 import {
   address,
@@ -76,6 +78,7 @@ const details = ref(window.innerWidth >= 1280),
   dialog = ref(''),
   edit = ref(null),
   raw = ref(null)
+const replyId = ref(null)
 const draft = ref(''),
   mentions = ref([]),
   attachment = ref(null),
@@ -90,13 +93,16 @@ watch([selected, entered], () => {
   preview.value = ''
 })
 const drafts = new Map()
-let toastTimer, pressTimer, cleanupKeyboard
+let toastTimer, pressTimer, cleanupKeyboard, backListener
 const current = computed(() => model.value.rooms.find((r) => r.id === selected.value))
 const agent = (id) => model.value.bots.find((b) => b.id === id)
 const currentBot = computed(() =>
   current.value?.kind === 'private' ? agent(current.value.members[0]) : null,
 )
 const chat = computed(() => messages.value.filter((m) => m.room === selected.value))
+const byMessage = computed(() => new Map(chat.value.map((m) => [m.id, m])))
+const quoted = computed(() => byMessage.value.get(replyId.value))
+const actionMessage = computed(() => byMessage.value.get(edit.value?.id))
 const recent = computed(() => {
   const map = new Map()
   for (const m of messages.value) map.set(m.room, m)
@@ -142,6 +148,7 @@ function messagePreview(m) {
   if (!m) return '还没有消息'
   if (m.recalled) return '消息已撤回'
   return m.segments
+    .filter((s) => s.type !== 'reply')
     .map((s) =>
       s.type === 'text'
         ? s.data.text.replace(/[*`#]/g, '')
@@ -156,10 +163,52 @@ function messagePreview(m) {
     )
     .join(' ')
 }
-function notice(s) {
+function quoteText(id) {
+  const m = byMessage.value.get(Number(id))
+  if (!m) return '原消息不可用'
+  if (m.recalled) return '原消息已撤回'
+  return historicalName(m.sender, m.id) + ' · ' + (messagePreview(m).slice(0, 160) || '消息')
+}
+function jumpTo(id) {
+  const el = document.getElementById('msg-' + Number(id))
+  if (!el) return notice('原消息不可用')
+  el.scrollIntoView({ block: 'center' })
+  el.animate?.([{ backgroundColor: '#accf99aa' }, { backgroundColor: 'transparent' }], 1300)
+}
+function actions(m) {
+  clearTimeout(pressTimer)
+  if (dialog.value || preview.value) return
+  window.getSelection()?.removeAllRanges()
+  openDialog('message', m)
+}
+function cancelPress() {
+  clearTimeout(pressTimer)
+}
+function endPress(event) {
+  cancelPress()
+  // Suppress the synthetic tap on the newly opened menu when the finger lifts.
+  if (dialog.value === 'message' && event.cancelable) event.preventDefault()
+}
+function startPress(event, m) {
+  clearTimeout(pressTimer)
+  if (event.touches.length === 1) pressTimer = setTimeout(() => actions(m), 500)
+}
+function quote(m) {
+  if (!m || m.recalled) return
+  replyId.value = m.id
+  dialog.value = ''
+  input.value?.focus()
+}
+watch(quoted, (m) => {
+  if (replyId.value && (!m || m.recalled)) {
+    replyId.value = null
+    notice('原消息已撤回或不可用，引用已取消')
+  }
+})
+function notice(s, duration = 3500) {
   toast.value = s
   clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => (toast.value = ''), 3500)
+  toastTimer = setTimeout(() => (toast.value = ''), duration)
 }
 function openDialog(k, b = null) {
   menu.value = ''
@@ -172,10 +221,12 @@ function select(id) {
       drafts.set(selected.value, {
         instance: current.value.instance,
         draft: draft.value,
+        replyId: replyId.value,
         mentions: mentions.value,
         attachment: attachment.value,
       })
     const d = drafts.get(id)
+    replyId.value = d?.replyId || null
     draft.value = d?.draft || ''
     mentions.value = d?.mentions || []
     attachment.value = d?.attachment || null
@@ -200,6 +251,9 @@ watch(
 watch(entered, (v) => {
   if (!v) {
     drafts.clear()
+    replyId.value = null
+    menu.value = ''
+    details.value = false
     draft.value = ''
     mentions.value = []
     attachment.value = null
@@ -220,6 +274,7 @@ watch(
     const old = previous?.find((r) => r.id === selected.value)
     const r = live.get(selected.value)
     if (old && (!r || old.instance !== r.instance)) {
+      replyId.value = null
       draft.value = ''
       mentions.value = []
       attachment.value = null
@@ -263,6 +318,10 @@ async function submit(quick) {
   if (text) segments.push({ type: 'text', data: { text } })
   if (attachment.value && typeof quick !== 'string') segments.push(attachment.value)
   if (!segments.length) return
+  if (replyId.value && typeof quick !== 'string') {
+    if (!quoted.value || quoted.value.recalled) return notice('引用的消息已失效')
+    segments.unshift({ type: 'reply', data: { id: String(replyId.value) } })
+  }
   const payload = JSON.stringify([r, segments])
   if (retry?.payload !== payload)
     retry = { payload, nonce: crypto.randomUUID?.() || Date.now() + '-' + Math.random() }
@@ -278,6 +337,7 @@ async function submit(quick) {
     retry = null
     if (typeof quick !== 'string') {
       if (selected.value === r) {
+        replyId.value = null
         draft.value = ''
         mentions.value = []
         attachment.value = null
@@ -331,18 +391,54 @@ function showRooms() {
 function closeOverlays(e) {
   if (!e.target.closest('.menu-wrap')) menu.value = ''
 }
-function esc(e) {
-  if (preview.value) return
-  if (e.key === 'Escape') {
-    if (dialog.value) dialog.value = ''
-    else if (menu.value) menu.value = ''
-    else details.value = false
+function dismissLayer() {
+  if (preview.value) preview.value = ''
+  else if (dialog.value) dialog.value = ''
+  else if (menu.value) menu.value = ''
+  else if (details.value && entered.value) details.value = false
+  else return false
+  return true
+}
+const exitPrompt = '再按一次返回键退出间信'
+let exitUntil = 0
+function cancelExit() {
+  exitUntil = 0
+  if (toast.value === exitPrompt) toast.value = ''
+}
+watch([entered, mobileChat, dialog, preview, menu, details, selected, search, filter], cancelExit)
+function androidBack() {
+  clearTimeout(pressTimer)
+  if (dismissLayer()) return
+  if (entered.value && mobileChat.value && window.matchMedia('(max-width: 767px)').matches) {
+    showRooms()
+    return
   }
+  if (entered.value && search.value) {
+    search.value = ''
+    return
+  }
+  const now = performance.now()
+  if (now < exitUntil) {
+    cancelExit()
+    NativeApp.exitApp()
+    return
+  }
+  exitUntil = now + 2000
+  notice(exitPrompt, 2000)
+}
+function esc(e) {
+  if (e.key !== 'Escape' || preview.value || e.defaultPrevented) return
+  dismissLayer()
 }
 onMounted(async () => {
   if (desktop && localStorage.getItem('jx-local')) openLocal()
   else if (token.value && address.value) login(address.value, token.value)
   document.addEventListener('click', closeOverlays)
+  if (Capacitor.getPlatform() === 'android') {
+    backListener = NativeApp.addListener('backButton', androidBack)
+    document.addEventListener('visibilitychange', cancelExit)
+    document.addEventListener('pointerdown', cancelExit)
+  }
   document.addEventListener('keydown', esc)
   if (Capacitor.isNativePlatform())
     cleanupKeyboard = await Keyboard.addListener('keyboardDidShow', () => scrollEnd())
@@ -350,6 +446,11 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   document.removeEventListener('click', closeOverlays)
   document.removeEventListener('keydown', esc)
+  clearTimeout(pressTimer)
+  clearTimeout(toastTimer)
+  backListener?.then((handle) => handle.remove())
+  document.removeEventListener('visibilitychange', cancelExit)
+  document.removeEventListener('pointerdown', cancelExit)
   cleanupKeyboard?.remove()
 })
 </script>
@@ -529,7 +630,11 @@ onBeforeUnmount(() => {
               {{ date(m.time) }}
               <span />
             </div>
-            <article class="message" :class="{ mine: m.sender === model.userId }">
+            <article
+              :id="'msg-' + m.id"
+              class="message"
+              :class="{ mine: m.sender === model.userId }"
+            >
               <Avatar :id="m.sender" :avatar="senderAvatar(m)" small />
               <div class="msg-stack">
                 <div class="msg-meta">
@@ -542,10 +647,11 @@ onBeforeUnmount(() => {
                   :class="{
                     welcome: m.sender === model.guideId && m.segments[0]?.type === 'x_welcome',
                   }"
-                  @contextmenu.prevent="showJson(m)"
-                  @touchstart.passive="pressTimer = setTimeout(() => showJson(m), 600)"
-                  @touchend="clearTimeout(pressTimer)"
-                  @touchmove="clearTimeout(pressTimer)"
+                  @contextmenu.prevent="actions(m)"
+                  @touchstart.passive="startPress($event, m)"
+                  @touchcancel="cancelPress"
+                  @touchend="endPress"
+                  @touchmove.passive="cancelPress"
                 >
                   <em v-if="m.recalled">消息已撤回</em>
                   <template v-for="(s, j) in m.segments" :key="j">
@@ -577,6 +683,15 @@ onBeforeUnmount(() => {
                         </div>
                       </div>
                     </template>
+                    <button
+                      v-else-if="s.type === 'reply'"
+                      class="quote-strip"
+                      title="定位原消息"
+                      @click="jumpTo(s.data.id)"
+                    >
+                      <Reply :size="15" />
+                      <span>{{ quoteText(s.data.id) }}</span>
+                    </button>
                     <RichText v-else-if="s.type === 'text'" :text="s.data.text" @notice="notice" />
                     <span v-else-if="s.type === 'at'" class="mention">
                       @{{ historicalName(Number(s.data.qq), m.id) }}
@@ -664,6 +779,15 @@ onBeforeUnmount(() => {
       </div>
       <div class="compose-area">
         <div class="composer">
+          <div v-if="quoted" class="draft-quote">
+            <button class="quote-strip" @click="jumpTo(replyId)">
+              <Reply :size="15" />
+              <span>{{ quoteText(replyId) }}</span>
+            </button>
+            <button class="icon" aria-label="取消引用" @click="replyId = null">
+              <X :size="16" />
+            </button>
+          </div>
           <div v-if="mentions.length || attachment" class="chips">
             <button v-for="id in mentions" @click="mentions = mentions.filter((v) => v !== id)">
               @{{ agent(id)?.name }}
@@ -832,8 +956,22 @@ onBeforeUnmount(() => {
     </aside>
   </main>
   <ImageViewer v-if="preview && entered" :src="preview" @close="preview = ''" />
+  <div v-if="dialog === 'message'" class="veil" @click.self="dialog = ''">
+    <section class="modal message-actions" role="dialog" aria-modal="true" aria-label="消息操作">
+      <p>{{ quoteText(edit.id) }}</p>
+      <button v-if="actionMessage && !actionMessage.recalled" @click="quote(actionMessage)">
+        <Reply :size="18" />
+        引用
+      </button>
+      <button v-if="actionMessage" @click="showJson(actionMessage)">
+        <Braces :size="18" />
+        查看原始 JSON
+      </button>
+      <button @click="dialog = ''">取消</button>
+    </section>
+  </div>
   <RoomActions
-    v-if="dialog === 'members' || dialog === 'delete'"
+    v-else-if="dialog === 'members' || dialog === 'delete'"
     :key="dialog + edit.instance"
     :target="edit"
     :intent="dialog"

@@ -1608,3 +1608,57 @@ code,
 .login-form > p + .primary {
   margin-top: 0;
 }
+
+.quote-strip,
+.draft-quote,
+.message-actions button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.quote-strip {
+  width: 100%;
+  max-width: min(420px, 64vw);
+  padding: 6px 10px;
+  color: #45604f;
+  border-left: 3px solid #799b73;
+  border-radius: 4px;
+  background: #38583510;
+  font-size: 12px;
+  text-align: left;
+  margin-bottom: 6px;
+}
+.quote-strip span,
+.message-actions p {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.draft-quote {
+  margin: 10px 12px 0;
+}
+.draft-quote .quote-strip {
+  flex: 1;
+  margin: 0;
+  max-width: none;
+}
+.message-actions {
+  padding: 12px;
+  max-width: 330px;
+}
+.message-actions p {
+  margin: 5px 10px 12px;
+}
+.message-actions button {
+  padding: 12px;
+  width: 100%;
+  border-radius: 9px;
+}
+.message-actions button:hover {
+  background: #e8f0e4;
+}
+.message-actions button:last-child {
+  justify-content: center;
+  border-top: 1px solid #dde4d9;
+}
