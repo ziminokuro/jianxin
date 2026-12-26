@@ -16,7 +16,7 @@
 
 ## Windows 快速开始
 
-1. 在 [Releases](https://github.com/ziminokuro/jianxin/releases/latest) 下载 `Jianxin-1.3.0-windows-x64.zip`。将**整个压缩包**解压到新文件夹，保留所有 DLL 和 `resources` 目录，双击 `Jianxin.exe`。程序未做 Windows 代码签名。可以用 PowerShell 的 `Get-FileHash .\Jianxin-1.3.0-windows-x64.zip` 与发布页的 `SHA256SUMS.txt` 核对。
+1. 在 [Releases](https://github.com/ziminokuro/jianxin/releases/latest) 下载文件名以 `-windows-x64.zip` 结尾的压缩包。将**整个压缩包**解压到新文件夹，保留所有 DLL 和 `resources` 目录，双击 `Jianxin.exe`。程序未做 Windows 代码签名。可用 PowerShell 的 `Get-FileHash .\Jianxin-1.3.3-windows-x64.zip` 计算 SHA-256，与同一版本发布页的 `SHA256SUMS.txt` 核对。其他版本请替换命令中的文件名。
 2. **自己电脑上试用**，点「打开本机工作区」。程序在 `127.0.0.1:8787` 启动内置服务，自动生成密钥并登录，不用另装 Node.js、数据库或 Docker。首次启动后，在「onebot助手」点「检查连接」，看到「onebot服务器运行正常」就可以接入 AI 了。
 3. **已有自建服务**，直接填 `https://你的域名` 和该服务器的工作区令牌。通过「工作区设置 → 退出工作区」可以切换。旧服务端需要升级到此版本，或把 `jianxin://localhost` 加入 `ALLOWED_ORIGINS`。
 
@@ -39,7 +39,7 @@ $env:JIANXIN_PORT = '8788'
 | 浏览器或 Android | 一个可访问的间信服务器。浏览器使用现代 Chromium、Firefox 或 Safari。Android 使用带新版系统 WebView 的设备，正式 APK 请连接 HTTPS |
 | AI 对话 | 支持文中 OneBot v11 接口的 Agent，或提供 Chat Completions 接口的模型服务及示例 Agent |
 | 源码启动 | Node.js ≥ 22.19，推荐 24 LTS，npm。服务端使用内置 `node:sqlite` 和 `ws`，无需独立数据库 |
-| 前端与移动端 | npm 自动安装 Vue 3、Vite、idb-keyval、Markdown 渲染、高亮、KaTeX、DOMPurify、Lucide 和 Capacitor 7 等。原生构建另需 Android SDK 35 与 JDK 21，或 macOS 和 Xcode |
+| 前端与移动端 | npm 自动安装 Vue 3、Vite、TanStack Virtual、idb-keyval、Markdown 渲染、高亮、KaTeX、DOMPurify、Lucide 和 Capacitor 7 等。原生构建另需 Android SDK 35 与 JDK 21，或 macOS 和 Xcode |
 | 公网部署 | Docker 和 Compose、域名及可访问的 80/443 端口。也可自行反向代理 Node.js 服务 |
 
 依赖清单见 [package.json](package.json)，具体版本由 [package-lock.json](package-lock.json) 锁定。
@@ -64,6 +64,8 @@ npm start
 进入「onebot助手」，点击「检查连接」。这条消息会经过 SQLite 和独立的 OneBot WebSocket 连接再回到聊天窗口。内置助手提供固定的接入说明与实时状态查询。
 
 开发模式使用 `npm run dev`，同时启动 Vite（5173）和onebot服务器（8787）。先结束占用相同端口的服务。协议和存储回归测试使用 `npm test`。
+
+运行 `npm run bench:chat -- 2000` 可以在本机 Chrome 中测量首次同步并显示消息、切换会话、输入和内置助手回复的耗时。脚本会构建正式版网页，在临时工作区创建两个会话，各写入 2,000 条测试消息，结束后清理。可调整消息条数，或通过环境变量 `CHROME_PATH` 指定 Chromium 浏览器路径。结果不含外部 AI 模型的推理时间。
 
 ## 接入第一个 AI
 
@@ -115,6 +117,7 @@ npm run agent
 - 在私聊的「会话信息」可以删除离线的外部 Agent。删除会释放 Self ID、清除私聊记录并退出所有群；群内历史保留原发送者的名字。
 - 目标 Agent 离线时客户端保留输入，重新在线后可以发送。每条发送请求带去重标识。服务端在线交付使用 WebSocket，Agent 进程是否完成处理由其回复确认。
 - 各设备使用同一服务器和工作区令牌。SQLite 变更序号用于补齐新增消息、撤回和审批状态。浏览器在 IndexedDB 缓存已同步的历史，退出工作区会清除本机缓存。
+- 翻看历史时，新消息不会打断阅读。点右下方的向下箭头可回到最新消息。自 1.3.3 起，客户端和服务器都升级后会自动使用更大的同步批次。只升级一侧时仍兼容原来的分页方式。
 - 支持 Markdown、代码高亮与复制、公式、折叠思考内容、图片和文件、合并转发、审批卡片。桌面可点消息旁的 JSON 按钮，手机长按消息可查看原始数据。
 - 长按消息（电脑端右键）选择「引用」，输入回复后发送。点击引用摘要可定位原消息，输入框旁的 × 可取消引用。群聊仍需 @ 目标 Agent。引用通过 OneBot v11 的 `reply` 消息段传递，示例 Agent 会用 `get_msg` 读取原文。
 - Android 返回键会逐层关闭图片预览、菜单和会话信息，再从聊天页返回会话列表。在列表上 2 秒内连续返回两次即可退出应用。
@@ -152,7 +155,7 @@ docker compose exec relay cat /app/data/owner.key
 
 浏览器访问已部署的 HTTPS 地址，即可使用单栏聊天。支持安装 Web 应用或添加到主屏幕。完成首次在线加载和同步后，可离线打开界面阅读已缓存的文字记录。
 
-Android 用户可以直接下载 [Release APK](https://github.com/ziminokuro/jianxin/releases/latest)。此前自行安装的调试包与正式包签名不同，无法直接覆盖。请先核实服务器地址、登录令牌和同步状态，避免丢失仅存在设备上的记录。
+Android 用户可在 [Releases](https://github.com/ziminokuro/jianxin/releases/latest) 下载文件名以 `-android.apk` 结尾的正式包。已安装旧版正式包的用户可以直接覆盖升级。此前自行安装的调试包与正式包签名不同，无法直接覆盖。请先核实服务器地址、登录令牌和同步状态，避免丢失仅存在设备上的记录。
 
 仓库也包含 Capacitor 原生工程。原生客户端首次打开时输入自己的 HTTPS 服务器地址与工作区令牌。配置的服务器必须能从手机访问。
 
@@ -195,7 +198,7 @@ adb reverse tcp:8787 tcp:8787
 
 ## 自行打包 Windows
 
-在源码目录执行 `npm ci` 和 `npm run windows`。构建脚本下载固定版本的 Electron Windows x64 官方压缩包，核对 SHA-256 后生成 `release/Jianxin-1.3.0-windows-x64.zip`。在 Linux 上也可交叉打包。离线使用时将 `ELECTRON_ZIP` 环境变量指向已下载的同版本 Electron 压缩包。自行构建的程序没有代码签名。
+在源码目录执行 `npm ci` 和 `npm run windows`。构建脚本下载固定版本的 Electron Windows x64 官方压缩包，核对 SHA-256 后生成 `release/Jianxin-<版本号>-windows-x64.zip`。在 Linux 上也可交叉打包。离线使用时将 `ELECTRON_ZIP` 环境变量指向已下载的同版本 Electron 压缩包。自行构建的程序没有代码签名。
 
 ## 常见问题与数据保护
 

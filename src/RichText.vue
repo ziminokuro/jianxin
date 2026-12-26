@@ -1,50 +1,52 @@
 <script>
-import MarkdownIt from 'markdown-it'
-import texmath from 'markdown-it-texmath'
-import katex from 'katex'
-import hljs from 'highlight.js/lib/core'
-import javascript from 'highlight.js/lib/languages/javascript'
-import python from 'highlight.js/lib/languages/python'
-import json from 'highlight.js/lib/languages/json'
-import bash from 'highlight.js/lib/languages/bash'
-import DOMPurify from 'dompurify'
-import 'katex/dist/katex.min.css'
-import 'highlight.js/styles/github.css'
-for (const [name, lang] of Object.entries({ javascript, python, json, bash }))
-  hljs.registerLanguage(name, lang)
-const md = new MarkdownIt({
-  linkify: false,
-  breaks: true,
-  highlight: (str, lang) =>
-    hljs.getLanguage(lang) ? hljs.highlight(str, { language: lang }).value : '',
-}).use(texmath, {
-  engine: katex,
-  delimiters: 'dollars',
-  katexOptions: { throwOnError: false, trust: false, maxExpand: 500 },
-})
-md.renderer.rules.link_open = (tokens, i, opts, env, self) => {
-  tokens[i].attrSet('target', '_blank')
-  tokens[i].attrSet('rel', 'noopener noreferrer')
-  return self.renderToken(tokens, i, opts)
+import { shallowRef } from 'vue'
+
+// Share one import and one parser per format across all visible messages.
+function lazyRenderer(load) {
+  const render = shallowRef()
+  let pending
+  return {
+    render,
+    ensure() {
+      pending ??= load()
+        .then((fn) => {
+          render.value = fn
+        })
+        .catch(() => {
+          pending = undefined
+        }) // Keep escaped text available offline.
+    },
+  }
 }
-const render = (text) =>
-  DOMPurify.sanitize(md.render(text), {
-    ADD_ATTR: ['target'],
-    FORBID_TAGS: ['img', 'style', 'iframe'],
-  })
+const markdown = lazyRenderer(() => import('./markdown').then((m) => m.createMarkdown()))
+const math = lazyRenderer(() => import('./mathMarkdown').then((m) => m.default))
+
+function format(text) {
+  const first = text.indexOf('$')
+  if (first !== -1 && text.lastIndexOf('$') > first + 1) return math
+  // Only skip Markdown for single lines without block markers, entities or inline markup.
+  if (/^[\s#+-]|^\d{1,9}[.)]|[\u0000\r\n\\`*_~&<>\[]/.test(text)) return markdown
+  return null
+}
 </script>
 <script setup>
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import { Copy } from 'lucide-vue-next'
 const props = defineProps({ text: { type: String, default: '' } })
+const renderer = computed(() => format(props.text))
+watch(renderer, (engine) => engine?.ensure(), { immediate: true })
 const parts = computed(() =>
   props.text
     .split(/(<think>[\s\S]*?<\/think>)/g)
     .filter(Boolean)
-    .map((s) => ({
-      think: s.startsWith('<think>') && s.endsWith('</think>'),
-      html: render(s.replace(/^<think>([\s\S]*)<\/think>$/, '$1')),
-    })),
+    .map((s) => {
+      const body = s.replace(/^<think>([\s\S]*)<\/think>$/, '$1')
+      return {
+        think: s.startsWith('<think>') && s.endsWith('</think>'),
+        body,
+        html: renderer.value?.render.value?.(body),
+      }
+    }),
 )
 const emit = defineEmits(['notice'])
 async function copyCode(e) {
@@ -59,14 +61,23 @@ async function copyCode(e) {
 </script>
 <template>
   <div class="rich">
-    <template v-for="(p, i) in parts" :key="i">
+    <div v-if="!renderer">
+      <p>{{ text }}</p>
+    </div>
+    <template v-else v-for="(p, i) in parts" :key="i">
       <details v-if="p.think">
         <summary>思考过程</summary>
-        <div v-html="p.html" />
+        <div v-if="p.html != null" v-html="p.html" />
+        <p v-else>{{ p.body }}</p>
       </details>
-      <div v-else v-html="p.html" />
+      <div v-else-if="p.html != null" v-html="p.html" />
+      <p v-else>{{ p.body }}</p>
     </template>
-    <button v-if="text.includes('```')" class="copycode" @click="copyCode">
+    <button
+      v-if="text.includes('```') && renderer?.render.value"
+      class="copycode"
+      @click="copyCode"
+    >
       <Copy :size="13" />
       复制代码
     </button>

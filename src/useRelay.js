@@ -1,5 +1,5 @@
-import { computed, ref, shallowRef, watch } from 'vue'
-import { get, set, del } from 'idb-keyval'
+import { computed, ref, shallowReactive, toRaw, watch } from 'vue'
+import { historyCache } from './historyCache.js'
 import { Capacitor } from '@capacitor/core'
 import { App } from '@capacitor/app'
 export const native = Capacitor.isNativePlatform()
@@ -16,16 +16,41 @@ if (hash.has('key')) {
 export const status = ref('idle'),
   authError = ref(''),
   model = ref({ bots: [], rooms: [], guideId: 10000, userId: 10001 })
-export const messages = shallowRef([]),
-  entered = ref(false)
+export const entered = ref(false)
 let socket,
   timer,
   seq = 0,
-  cacheKey = '',
   generation = 0,
-  cacheTimer,
-  byId = new Map()
+  cache
 let roomIndex = new Map()
+const logs = shallowReactive(new Map())
+const empty = Object.freeze([])
+export const recent = shallowReactive(new Map())
+export const messagesFor = (room) => logs.get(room) || empty
+// Only materialize a workspace-wide timeline if explicitly requested.
+export const messages = computed(() => [...logs.values()].flat().sort((a, b) => a.id - b.id))
+
+function position(list, id) {
+  let lo = 0,
+    hi = list.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (list[mid].id < id) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+export function messageIndex(room, id) {
+  const list = messagesFor(room)
+  const index = position(toRaw(list), id)
+  // Read only the target slot through the proxy to observe recalls and later inserts.
+  return list[index]?.id === id ? index : -1
+}
+export function findMessage(room, id) {
+  const index = messageIndex(room, id)
+  return index < 0 ? undefined : messagesFor(room)[index]
+}
 const pending = new Map()
 export const endpoint = () => address.value.replace(/\/$/, '')
 export const profile = computed(() => model.value.profile ?? { nickname: '我', avatar: null })
@@ -69,24 +94,26 @@ function settlePending() {
   }
   pending.clear()
 }
-function cache() {
-  clearTimeout(cacheTimer)
-  cacheTimer = setTimeout(() => {
-    if (cacheKey)
-      set(cacheKey, {
-        model: JSON.parse(JSON.stringify(model.value)),
-        messages: messages.value,
-        seq,
-      }).catch(() => {})
-  }, 180)
+function resetHistory() {
+  seq = 0
+  logs.clear()
+  recent.clear()
+  roomIndex.clear()
+  cache?.reset()
 }
 function updateModel(value) {
   const { bots, rooms, guideId, userId, workspaceId } = value
-  roomIndex = new Map(rooms.map((r) => [r.id, r]))
-  for (const [id, m] of byId) {
-    if (!visibleMessage(m)) byId.delete(id)
+  const next = new Map(rooms.map((r) => [r.id, r]))
+  // Presence/profile updates don't change history. Drop only removed or reused rooms.
+  for (const [id, old] of roomIndex) {
+    const room = next.get(id)
+    if (!room || room.instance !== old.instance || room.floor !== old.floor) {
+      logs.delete(id)
+      recent.delete(id)
+      cache?.drop(id)
+    }
   }
-  messages.value = [...byId.values()]
+  roomIndex = next
   model.value = {
     bots,
     rooms,
@@ -102,13 +129,63 @@ function visibleMessage(m) {
   return r && m.id > (r.floor || 0)
 }
 function apply(changes) {
+  // Populate newly discovered rooms on plain arrays before exposing them to Vue.
+  const touched = new Map()
   for (const c of changes) {
     if (c.seq <= seq) continue
-    if (visibleMessage(c.message)) byId.set(c.message.id, c.message)
     seq = c.seq
+    const m = c.message
+    if (!visibleMessage(m)) continue
+    let list = touched.get(m.room)
+    if (!list) {
+      list = logs.get(m.room) || []
+      touched.set(m.room, list)
+    }
+    const raw = toRaw(list)
+    const index = !raw.length || raw[raw.length - 1].id < m.id ? raw.length : position(raw, m.id)
+    let end = index
+    if (index === raw.length) list.push(m)
+    else if (raw[index].id === m.id) list[index] = m
+    else {
+      list.splice(index, 0, m)
+      end = list.length - 1
+    }
+    cache?.mark(m.room, index, end)
   }
-  messages.value = [...byId.values()].sort((a, b) => a.id - b.id)
-  cache()
+  for (const [room, list] of touched) {
+    if (!logs.has(room)) logs.set(room, shallowReactive(list))
+    recent.set(room, list.at(-1))
+  }
+  cache?.schedule()
+}
+async function restore(current) {
+  if (!crypto.subtle || !globalThis.indexedDB) return
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(address.value + '\n' + token.value),
+  )
+  if (current !== generation) return
+  const key =
+    'jx-' + Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
+  cache = historyCache(key, () => ({ model: model.value, logs, seq }))
+  const saved = await cache.read()
+  if (!saved || current !== generation) return
+  updateModel(saved.model)
+  const grouped = new Map()
+  for (const block of saved.blocks) {
+    for (const m of block) {
+      if (!visibleMessage(m)) continue
+      let list = grouped.get(m.room)
+      if (!list) grouped.set(m.room, (list = []))
+      list.push(m)
+    }
+  }
+  for (const [room, list] of grouped) {
+    logs.set(room, shallowReactive(list))
+    recent.set(room, list.at(-1))
+  }
+  seq = saved.seq
+  entered.value = true
 }
 export async function openLocal() {
   status.value = 'connecting'
@@ -160,38 +237,24 @@ export async function login(server, key, local = false) {
   localSession = local
   const current = ++generation
   clearTimeout(timer)
-  clearTimeout(cacheTimer)
+  cache?.close()
   socket?.close()
   settlePending()
   entered.value = false
-  byId = new Map()
-  messages.value = []
-  seq = 0
+  cache = null
+  resetHistory()
   token.value = key.trim()
   status.value = 'connecting'
-  // Hash cache identities so switching servers or tokens cannot mix workspaces.
-  cacheKey = ''
-  if (crypto.subtle) {
-    const digest = await crypto.subtle.digest(
-      'SHA-256',
-      new TextEncoder().encode(address.value + '\n' + token.value),
-    )
+  // Establish the socket concurrently with IndexedDB, then process events in order.
+  const restoring = restore(current).catch(() => {
     if (current !== generation) return
-    cacheKey =
-      'jx-' + Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
-    const saved = await get(cacheKey).catch(() => null)
-    if (current !== generation) return
-    if (saved) {
-      model.value = saved.model
-      messages.value = saved.messages
-      seq = saved.seq
-      byId = new Map(saved.messages.map((m) => [m.id, m]))
-      entered.value = true
-    }
-  }
-  connect(current)
+    cache?.close()
+    resetHistory()
+  })
+  connect(current, restoring)
+  await restoring
 }
-function connect(current) {
+function connect(current, restoring) {
   if (current !== generation) return
   clearTimeout(timer)
   let ws
@@ -209,8 +272,15 @@ function connect(current) {
   const timeout = setTimeout(() => {
     if (ws.readyState === 0) ws.close()
   }, 8000)
-  ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', token: token.value }))
+  ws.onopen = () => {
+    if (current === generation && ws === socket)
+      ws.send(JSON.stringify({ type: 'auth', token: token.value }))
+  }
   ws.onmessage = async (event) => {
+    if (restoring) {
+      await restoring
+      restoring = null
+    }
     if (current !== generation || ws !== socket) return
     const d = JSON.parse(event.data)
     if (d.type === 'result') {
@@ -225,9 +295,7 @@ function connect(current) {
     }
     if (d.type === 'ready') {
       if (d.workspaceId !== model.value.workspaceId || seq > d.latestSeq) {
-        seq = 0
-        byId = new Map()
-        messages.value = []
+        resetHistory()
       }
       updateModel(d)
       entered.value = true
@@ -242,13 +310,25 @@ function connect(current) {
         localStorage.setItem('jx-key', token.value)
       }
       try {
-        for (;;) {
-          const { changes } = await request('sync', { after: seq })
+        let after = seq,
+          batch = [],
+          lastPaint = performance.now()
+        // Live events are buffered, so don't keep chasing a moving server tail.
+        while (!after || after < (d.latestSeq ?? Infinity)) {
+          const { changes, hasMore } = await request('sync', { after, limit: 500 })
           if (current !== generation || ws !== socket) return
-          apply(changes)
-          if (changes.length < 100) break
+          batch.push(...changes)
+          // Older servers infer EOF from a short 100-change page.
+          if (!(hasMore ?? changes.length >= 100)) break
+          after = changes.at(-1).seq
+          if (performance.now() - lastPaint > 120) {
+            apply(batch)
+            batch = []
+            lastPaint = performance.now()
+          }
         }
-        apply(buffer)
+        apply(batch)
+        if (buffer.length) apply(buffer)
         buffer = []
         syncing = false
         status.value = 'online'
@@ -260,10 +340,11 @@ function connect(current) {
       else apply([d])
     } else if (d.type === 'state') {
       updateModel(d)
-      cache()
+      cache?.schedule()
     }
   }
-  ws.onclose = (e) => {
+  ws.onclose = async (e) => {
+    if (restoring) await restoring
     clearTimeout(timeout)
     if (current !== generation || ws !== socket) return
     settlePending()
@@ -315,14 +396,12 @@ export function reconnect() {
 export function logout(clearError = true) {
   generation++
   clearTimeout(timer)
-  clearTimeout(cacheTimer)
+  cache?.close()
   socket?.close()
   settlePending()
-  if (cacheKey) del(cacheKey).catch(() => {})
-  cacheKey = ''
-  seq = 0
-  messages.value = []
-  byId = new Map()
+  cache?.forget().catch(() => {})
+  cache = null
+  resetHistory()
   entered.value = false
   status.value = 'idle'
   localStorage.removeItem('jx-key')

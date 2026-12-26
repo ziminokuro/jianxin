@@ -477,9 +477,6 @@ code,
   margin: 0 auto;
   padding: 0 clamp(20px, 3vw, 48px);
 }
-.log-inner {
-  padding-bottom: 20px;
-}
 .date-line {
   display: flex;
   align-items: center;

@@ -30,7 +30,7 @@ import { normalizeMedia, asset } from './media.mjs'
 const send = (ws, payload) => {
   if (ws.readyState !== WebSocket.OPEN) return
   if (ws.bufferedAmount > 16 * 1024 * 1024) return ws.terminate()
-  ws.send(JSON.stringify(payload))
+  ws.send(typeof payload === 'string' ? payload : JSON.stringify(payload))
 }
 const nameFor = (id) => (id === USER ? profile().nickname : bot(id)?.name || String(id))
 const validId = (id) => Number.isSafeInteger(id) && id > 0 && id !== USER && id !== GUIDE
@@ -59,6 +59,7 @@ const allowedUrl = (endpoint) => {
 }
 
 export function createRelay(base) {
+  const readNonce = db.prepare('SELECT id FROM messages WHERE nonce=?')
   const connections = new Map(),
     clients = new Set(),
     dialers = new Map()
@@ -80,13 +81,18 @@ export function createRelay(base) {
     })),
   })
   const broadcast = (payload) => {
-    for (const ws of clients) send(ws, payload)
+    if (!clients.size) return
+    const encoded = JSON.stringify(payload)
+    for (const ws of clients) send(ws, encoded)
   }
-  const announce = () => broadcast({ type: 'state', ...state() })
+  const announce = () => {
+    if (clients.size) broadcast({ type: 'state', ...state() })
+  }
   function publish(change) {
     broadcast({ type: 'change', ...change })
     if (
       !clients.size &&
+      (process.env.NTFY_URL || process.env.BARK_URL) &&
       change.message.sender !== USER &&
       change.message.sender !== GUIDE &&
       !change.message.recalled
@@ -115,43 +121,48 @@ export function createRelay(base) {
     return r
   }
   const groupFor = (id, p) => requireRoom(room('g' + p.group_id), id)
+  const groupsFor = (id) => rooms().filter((r) => r.kind === 'group' && r.members.includes(id))
   function action(id, action, p) {
-    const groups = rooms().filter((r) => r.kind === 'group' && r.members.includes(id))
     const info = (r) => ({
       group_id: Number(r.id.slice(1)),
       group_name: r.name,
       member_count: r.members.length + 1,
       max_member_count: r.members.length + 1,
     })
-    const members = (r) =>
-      [USER, ...r.members].map((uid) => ({
-        ...member(uid, nameFor(uid)),
-        group_id: Number(r.id.slice(1)),
-      }))
+    const groupMember = (r, uid) => ({
+      ...member(uid, nameFor(uid)),
+      group_id: Number(r.id.slice(1)),
+    })
     switch (action) {
       case 'get_login_info':
         return { user_id: id, nickname: nameFor(id) }
       case 'get_status':
         return { online: true, good: true }
       case 'get_version_info':
-        return { app_name: 'jianxin', app_version: '1.3.0', protocol_version: 'v11' }
-      case 'get_friend_list':
-        return [{ user_id: USER, nickname: nameFor(USER), remark: nameFor(USER) }]
+        return { app_name: 'jianxin', app_version: '1.3.3', protocol_version: 'v11' }
+      case 'get_friend_list': {
+        const nickname = nameFor(USER)
+        return [{ user_id: USER, nickname, remark: nickname }]
+      }
       case 'get_stranger_info': {
-        if (![USER, id, ...groups.flatMap((g) => g.members)].includes(Number(p.user_id)))
+        const uid = Number(p.user_id)
+        if (uid !== USER && uid !== id && !groupsFor(id).some((g) => g.members.includes(uid)))
           throw Error('联系人不存在')
-        return member(Number(p.user_id), nameFor(Number(p.user_id)))
+        return member(uid, nameFor(uid))
       }
       case 'get_group_list':
-        return groups.map(info)
+        return groupsFor(id).map(info)
       case 'get_group_info':
         return info(groupFor(id, p))
-      case 'get_group_member_list':
-        return members(groupFor(id, p))
+      case 'get_group_member_list': {
+        const r = groupFor(id, p)
+        return [USER, ...r.members].map((uid) => groupMember(r, uid))
+      }
       case 'get_group_member_info': {
-        const m = members(groupFor(id, p)).find((m) => m.user_id === Number(p.user_id))
-        if (!m) throw Error('成员不存在')
-        return m
+        const r = groupFor(id, p)
+        const uid = Number(p.user_id)
+        if (uid !== USER && !r.members.includes(uid)) throw Error('成员不存在')
+        return groupMember(r, uid)
       }
       case 'can_send_image':
       case 'can_send_record':
@@ -174,7 +185,6 @@ export function createRelay(base) {
               segmentsOf(p.message, p.auto_escape === true || p.auto_escape === 'true'),
               base,
             )
-        if (JSON.stringify(segments).length > 512000) throw Error('消息内容过长')
         const m = publish(insert(r.id, id, segments))
         return { message_id: m.id, ...(forward ? { forward_id: String(m.id) } : {}) }
       }
@@ -320,7 +330,7 @@ export function createRelay(base) {
   function clientAction(req) {
     switch (req.type) {
       case 'sync':
-        return { changes: sync(Number.isSafeInteger(req.after) ? req.after : 0) }
+        return sync(Number.isSafeInteger(req.after) ? req.after : 0, req.limit)
       case 'profile_save': {
         if (req.workspaceId !== workspaceId) throw Error('工作区已切换，请重新打开设置')
         if (req.nickname === undefined && req.avatar === undefined)
@@ -427,7 +437,7 @@ export function createRelay(base) {
         const b = bot(r.members[0])
         if (!b || b.mode === 'builtin') throw Error('内置助手不能删除')
         if (connections.has(b.id)) throw Error('只能删除离线 Agent，请先断开连接')
-        const groups = rooms().filter((g) => g.kind === 'group' && g.members.includes(b.id))
+        const groups = groupsFor(b.id)
         retireBot(b, groups)
         stopDial(b.id)
         for (const g of groups) changeNotice(g, b.id, false)
@@ -437,7 +447,7 @@ export function createRelay(base) {
       case 'send': {
         if (typeof req.nonce !== 'string' || req.nonce.length > 100 || !req.nonce.length)
           throw Error('缺少消息标识')
-        const prior = db.prepare('SELECT id FROM messages WHERE nonce=?').get(req.nonce)
+        const prior = readNonce.get(req.nonce)
         if (prior) return { message_id: prior.id }
         const r = room(req.room)
         if (!r || (req.instance && req.instance !== r.instance)) throw Error('会话不存在或已变更')
@@ -449,7 +459,6 @@ export function createRelay(base) {
           if (!source || source.room !== r.id || source.id <= r.floor || source.recalled)
             throw Error('引用的消息不存在或已撤回')
         }
-        if (JSON.stringify(segments).length > 512000) throw Error('消息内容过长')
         const ids =
           r.kind === 'private'
             ? r.members

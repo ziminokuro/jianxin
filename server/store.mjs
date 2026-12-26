@@ -34,6 +34,8 @@ db.exec(`
     nonce TEXT UNIQUE
   );
   CREATE TABLE IF NOT EXISTS changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, msg INTEGER NOT NULL REFERENCES messages(id));
+  CREATE INDEX IF NOT EXISTS messages_room ON messages(room);
+  CREATE INDEX IF NOT EXISTS changes_msg ON changes(msg);
   CREATE TABLE IF NOT EXISTS retired_bots (
     id INTEGER NOT NULL, through INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (id, through)
   );
@@ -52,13 +54,11 @@ export const workspaceId = db
 export const USER = 10001
 export const GUIDE = 10000
 export const now = () => Math.floor(Date.now() / 1000)
-export const profile = () =>
-  db.prepare('SELECT nickname,avatar FROM owner_profile WHERE id=1').get()
+const readProfile = db.prepare('SELECT nickname,avatar FROM owner_profile WHERE id=1')
+const readBot = db.prepare('SELECT * FROM bots WHERE id=?')
+export const profile = () => readProfile.get()
 export const bots = () => db.prepare('SELECT * FROM bots ORDER BY id').all()
-export const bot = (id) => db.prepare('SELECT * FROM bots WHERE id=?').get(id)
-const unpackRoom = (r) => r && { ...r, members: JSON.parse(r.members) }
-export const rooms = () => db.prepare('SELECT * FROM rooms ORDER BY rowid').all().map(unpackRoom)
-export const room = (id) => unpackRoom(db.prepare('SELECT * FROM rooms WHERE id=?').get(id))
+export const bot = (id) => readBot.get(id)
 export function transaction(fn) {
   db.exec('BEGIN IMMEDIATE')
   try {
@@ -97,6 +97,10 @@ transaction(() => {
     }
   }
 })
+const readRoom = db.prepare('SELECT * FROM rooms WHERE id=?')
+const unpackRoom = (r) => r && { ...r, members: JSON.parse(r.members) }
+export const rooms = () => db.prepare('SELECT * FROM rooms ORDER BY rowid').all().map(unpackRoom)
+export const room = (id) => unpackRoom(readRoom.get(id))
 function lastMessageId() {
   return db.prepare("SELECT seq FROM sqlite_sequence WHERE name='messages'").get()?.seq || 0
 }
@@ -144,31 +148,56 @@ export function addBot(id, name, mode, endpoint, token) {
     addRoom('p' + id, name, [id], 'private')
   })
 }
+const readMessage = db.prepare(
+  'SELECT id,room,sender,segments,time,recalled FROM messages WHERE id=?',
+)
+const writeMessage = db.prepare(
+  'INSERT INTO messages(room,sender,segments,time,nonce) VALUES (?,?,?,?,?)',
+)
+const writeChange = db.prepare('INSERT INTO changes(msg) VALUES (?)')
+function unpackMessage({ id, room, sender, segments, time, recalled }) {
+  return { id, room, sender, segments: recalled ? [] : JSON.parse(segments), time, recalled }
+}
 export function message(id) {
-  const row = db
-    .prepare('SELECT id,room,sender,segments,time,recalled FROM messages WHERE id=?')
-    .get(id)
-  return row && { ...row, segments: row.recalled ? [] : JSON.parse(row.segments) }
+  const row = readMessage.get(id)
+  return row && unpackMessage(row)
 }
 export function recordChange(id) {
-  const seq = Number(db.prepare('INSERT INTO changes(msg) VALUES (?)').run(id).lastInsertRowid)
+  const seq = Number(writeChange.run(id).lastInsertRowid)
   return { seq, message: message(id) }
 }
 export function insert(roomId, sender, segments, nonce = null) {
+  const body = JSON.stringify(segments)
+  if (body.length > 512000) throw Error('消息内容过长')
+  const time = now()
   return transaction(() => {
-    const id = Number(
-      db
-        .prepare('INSERT INTO messages(room,sender,segments,time,nonce) VALUES (?,?,?,?,?)')
-        .run(roomId, sender, JSON.stringify(segments), now(), nonce).lastInsertRowid,
-    )
-    return recordChange(id)
+    const id = Number(writeMessage.run(roomId, sender, body, time, nonce).lastInsertRowid)
+    const seq = Number(writeChange.run(id).lastInsertRowid)
+    return { seq, message: { id, room: roomId, sender, segments, time, recalled: 0 } }
   })
 }
-export function sync(after) {
-  return db
-    .prepare('SELECT seq,msg FROM changes WHERE seq>? ORDER BY seq LIMIT 100')
-    .all(after)
-    .map((c) => ({ seq: c.seq, message: message(c.msg) }))
+const readChanges = db.prepare(`
+  SELECT c.seq, m.id, m.room, m.sender, m.time, m.recalled,
+         CASE WHEN m.recalled THEN '[]' ELSE m.segments END AS segments
+  FROM changes c JOIN messages m ON m.id = c.msg
+  WHERE c.seq > ? ORDER BY c.seq LIMIT ?
+`)
+export function sync(after, requested) {
+  // Older clients infer EOF from a short page, so only opt-in clients use a byte budget.
+  const paged = Number.isSafeInteger(requested) && requested > 0
+  const limit = paged ? Math.min(requested, 500) : 100
+  const changes = []
+  let remaining = 2 * 1024 * 1024
+  for (const row of readChanges.iterate(after, paged ? limit + 1 : limit)) {
+    if (paged) {
+      // Budget the UTF-8 message body plus the small change envelope. Always make progress.
+      remaining -= Buffer.byteLength(row.segments) + 160
+      if (changes.length === limit || (changes.length > 0 && remaining < 0))
+        return { changes, hasMore: true }
+    }
+    changes.push({ seq: row.seq, message: unpackMessage(row) })
+  }
+  return paged ? { changes, hasMore: false } : { changes }
 }
 if (!bot(GUIDE)) addBot(GUIDE, 'onebot助手', 'builtin', '', randomBytes(32).toString('hex'))
 else if (bot(GUIDE).name === '中转助手')

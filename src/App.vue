@@ -1,13 +1,5 @@
 <script setup>
-import {
-  defineAsyncComponent,
-  ref,
-  computed,
-  watch,
-  nextTick,
-  onMounted,
-  onBeforeUnmount,
-} from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import {
   MessageSquare,
   MessagesSquare,
@@ -49,7 +41,10 @@ import {
   status,
   model,
   profile,
-  messages,
+  messagesFor,
+  findMessage,
+  messageIndex,
+  recent,
   request,
   endpoint,
   uploadMedia,
@@ -61,7 +56,13 @@ import Topology from './Topology.vue'
 import Avatar from './Avatar.vue'
 import ImageViewer from './ImageViewer.vue'
 import AvatarEditor from './AvatarEditor.vue'
-const RichText = defineAsyncComponent(() => import('./RichText.vue'))
+import RichText from './RichText.vue'
+import ChatHistory from './ChatHistory.vue'
+const narrowScreen = window.matchMedia('(max-width: 767px)')
+const narrow = ref(narrowScreen.matches)
+function onResize() {
+  narrow.value = narrowScreen.matches
+}
 const preview = ref('')
 const mobileInput =
   Capacitor.isNativePlatform() ||
@@ -83,40 +84,40 @@ const draft = ref(''),
   mentions = ref([]),
   attachment = ref(null),
   busy = ref(false),
+  slowSend = ref(false),
   uploading = ref(false)
-const pane = ref(null),
+const historyView = ref(null),
   input = ref(null),
   uploader = ref(null),
-  toast = ref(''),
-  scrolledAway = ref(false)
+  toast = ref('')
 watch([selected, entered], () => {
   preview.value = ''
 })
 const drafts = new Map()
 let toastTimer, pressTimer, cleanupKeyboard, backListener
 const current = computed(() => model.value.rooms.find((r) => r.id === selected.value))
-const agent = (id) => model.value.bots.find((b) => b.id === id)
+const agents = computed(() => new Map(model.value.bots.map((b) => [b.id, b])))
+const agent = (id) => agents.value.get(id)
 const currentBot = computed(() =>
   current.value?.kind === 'private' ? agent(current.value.members[0]) : null,
 )
-const chat = computed(() => messages.value.filter((m) => m.room === selected.value))
-const byMessage = computed(() => new Map(chat.value.map((m) => [m.id, m])))
-const quoted = computed(() => byMessage.value.get(replyId.value))
-const actionMessage = computed(() => byMessage.value.get(edit.value?.id))
-const recent = computed(() => {
-  const map = new Map()
-  for (const m of messages.value) map.set(m.room, m)
-  return map
-})
-const roomList = computed(() =>
-  model.value.rooms
+const chat = computed(() => messagesFor(selected.value))
+const quoted = computed(() =>
+  replyId.value ? findMessage(selected.value, replyId.value) : undefined,
+)
+const actionMessage = computed(() =>
+  dialog.value === 'message' ? findMessage(selected.value, edit.value.id) : undefined,
+)
+const roomList = computed(() => {
+  const query = search.value.toLowerCase()
+  return model.value.rooms
     .filter(
       (r) =>
-        r.name.toLowerCase().includes(search.value.toLowerCase()) &&
+        (!query || r.name.toLowerCase().includes(query)) &&
         (filter.value === '全部' || r.kind === (filter.value === '私聊' ? 'private' : 'group')),
     )
-    .sort((a, b) => (recent.value.get(b.id)?.id || 0) - (recent.value.get(a.id)?.id || 0)),
-)
+    .sort((a, b) => (recent.get(b.id)?.id || 0) - (recent.get(a.id)?.id || 0))
+})
 const disabled = computed(
   () =>
     busy.value ||
@@ -124,14 +125,18 @@ const disabled = computed(
     status.value !== 'online' ||
     (currentBot.value && !currentBot.value.online),
 )
-const time = (t) =>
-  new Date(t * 1000).toLocaleTimeString('zh-CN', {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  })
-const date = (t) =>
-  new Date(t * 1000).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' })
+const clockFormat = new Intl.DateTimeFormat('zh-CN', {
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+})
+const dateFormat = new Intl.DateTimeFormat('zh-CN', {
+  month: 'long',
+  day: 'numeric',
+  weekday: 'long',
+})
+const time = (t) => clockFormat.format(t * 1000)
+const date = (t) => dateFormat.format(t * 1000)
 const localDay = (t) => new Date(t * 1000).toDateString()
 function retiredOwner(id, messageId) {
   return model.value.retiredBots?.find((b) => b.id === id && messageId <= b.through)
@@ -151,7 +156,7 @@ function messagePreview(m) {
     .filter((s) => s.type !== 'reply')
     .map((s) =>
       s.type === 'text'
-        ? s.data.text.replace(/[*`#]/g, '')
+        ? s.data.text.slice(0, 256).replace(/[*`#]/g, '')
         : s.type === 'x_welcome'
           ? '欢迎来到你的私人 Agent 工作区'
           : s.type === 'at'
@@ -162,18 +167,18 @@ function messagePreview(m) {
               ']',
     )
     .join(' ')
+    .slice(0, 160)
 }
 function quoteText(id) {
-  const m = byMessage.value.get(Number(id))
+  const m = findMessage(selected.value, Number(id))
   if (!m) return '原消息不可用'
   if (m.recalled) return '原消息已撤回'
-  return historicalName(m.sender, m.id) + ' · ' + (messagePreview(m).slice(0, 160) || '消息')
+  return historicalName(m.sender, m.id) + ' · ' + (messagePreview(m) || '消息')
 }
 function jumpTo(id) {
-  const el = document.getElementById('msg-' + Number(id))
-  if (!el) return notice('原消息不可用')
-  el.scrollIntoView({ block: 'center' })
-  el.animate?.([{ backgroundColor: '#accf99aa' }, { backgroundColor: 'transparent' }], 1300)
+  const index = messageIndex(selected.value, Number(id))
+  if (index < 0) return notice('原消息不可用')
+  historyView.value?.jumpTo(index)
 }
 function actions(m) {
   clearTimeout(pressTimer)
@@ -234,20 +239,12 @@ function select(id) {
   selected.value = id
   mobileChat.value = true
   menu.value = ''
-  scrolledAway.value = false
   scrollEnd()
 }
 async function scrollEnd() {
   await nextTick()
-  if (pane.value) pane.value.scrollTop = pane.value.scrollHeight
+  historyView.value?.latest()
 }
-watch(
-  () => [chat.value.length, entered.value],
-  () => {
-    if (!scrolledAway.value) scrollEnd()
-  },
-  { flush: 'post' },
-)
 watch(entered, (v) => {
   if (!v) {
     drafts.clear()
@@ -285,10 +282,6 @@ watch(
     } else if (r) mentions.value = mentions.value.filter((id) => r.members.includes(id))
   },
 )
-function onScroll() {
-  const p = pane.value
-  if (p) scrolledAway.value = p.scrollHeight - p.scrollTop - p.clientHeight > 100
-}
 function showJson(m) {
   raw.value = m
   openDialog('json')
@@ -326,29 +319,60 @@ async function submit(quick) {
   if (retry?.payload !== payload)
     retry = { payload, nonce: crypto.randomUUID?.() || Date.now() + '-' + Math.random() }
   busy.value = true
-  scrolledAway.value = false
+  const instance = current.value.instance
+  const originalDraft = draft.value
+  const sentAttachment = attachment.value
+  const sentReply = replyId.value
+  const sentMentions = [...mentions.value]
+  const sending = setTimeout(() => (slowSend.value = true), 200)
+  const active = () => entered.value && selected.value === r && current.value?.instance === instance
+  const fromComposer = typeof quick !== 'string'
+  if (fromComposer) draft.value = ''
   try {
     await request('send', {
       room: r,
-      instance: current.value.instance,
+      instance,
       segments,
       nonce: retry.nonce,
     })
     retry = null
-    if (typeof quick !== 'string') {
-      if (selected.value === r) {
-        replyId.value = null
-        draft.value = ''
-        mentions.value = []
-        attachment.value = null
-      } else drafts.delete(r)
+    if (fromComposer) {
+      // Only clear what was sent. A slow acknowledgement may arrive in another room.
+      const removeSent = (ids) => ids.filter((id) => !sentMentions.includes(id))
+      if (active()) {
+        if (replyId.value === sentReply) replyId.value = null
+        if (attachment.value === sentAttachment) attachment.value = null
+        mentions.value = removeSent(mentions.value)
+      } else {
+        const saved = drafts.get(r)
+        if (saved?.instance === instance) {
+          if (saved.replyId === sentReply) saved.replyId = null
+          if (saved.attachment === sentAttachment) saved.attachment = null
+          saved.mentions = removeSent(saved.mentions || [])
+        }
+      }
     }
-    await scrollEnd()
+    if (active()) await scrollEnd()
   } catch (e) {
+    if (fromComposer && originalDraft) {
+      const restore = (next) => (next ? originalDraft + '\n' + next : originalDraft)
+      const saved = drafts.get(r)
+      if (active()) draft.value = restore(draft.value)
+      else if (saved?.instance === instance) saved.draft = restore(saved.draft)
+    }
     notice(e.message)
   } finally {
+    clearTimeout(sending)
+    slowSend.value = false
     busy.value = false
-    input.value?.focus()
+    if (
+      active() &&
+      !dialog.value &&
+      !preview.value &&
+      (document.activeElement === document.body ||
+        document.activeElement?.classList.contains('send'))
+    )
+      input.value?.focus()
   }
 }
 async function upload(e) {
@@ -409,7 +433,7 @@ watch([entered, mobileChat, dialog, preview, menu, details, selected, search, fi
 function androidBack() {
   clearTimeout(pressTimer)
   if (dismissLayer()) return
-  if (entered.value && mobileChat.value && window.matchMedia('(max-width: 767px)').matches) {
+  if (entered.value && mobileChat.value && narrow.value) {
     showRooms()
     return
   }
@@ -433,6 +457,7 @@ function esc(e) {
 onMounted(async () => {
   if (desktop && localStorage.getItem('jx-local')) openLocal()
   else if (token.value && address.value) login(address.value, token.value)
+  narrowScreen.addEventListener('change', onResize)
   document.addEventListener('click', closeOverlays)
   if (Capacitor.getPlatform() === 'android') {
     backListener = NativeApp.addListener('backButton', androidBack)
@@ -444,6 +469,7 @@ onMounted(async () => {
     cleanupKeyboard = await Keyboard.addListener('keyboardDidShow', () => scrollEnd())
 })
 onBeforeUnmount(() => {
+  narrowScreen.removeEventListener('change', onResize)
   document.removeEventListener('click', closeOverlays)
   document.removeEventListener('keydown', esc)
   clearTimeout(pressTimer)
@@ -540,6 +566,7 @@ onBeforeUnmount(() => {
         <button
           v-for="r in roomList"
           :key="r.id"
+          v-memo="[r, model, selected === r.id, recent.get(r.id)]"
           class="room-item"
           :class="{ selected: r.id === selected }"
           @click="select(r.id)"
@@ -576,7 +603,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </aside>
-    <section class="conversation" v-if="current">
+    <section class="conversation" v-if="current && (!narrow || mobileChat)">
       <header class="chat-head">
         <button class="icon back" aria-label="返回会话列表" @click="mobileChat = false">
           <ChevronLeft />
@@ -615,168 +642,161 @@ onBeforeUnmount(() => {
           <PanelRight :size="19" />
         </button>
       </header>
-      <div class="chat-log" ref="pane" @scroll="onScroll">
-        <div class="log-inner">
-          <p v-if="!chat.length" class="empty-log">
+      <ChatHistory ref="historyView" :key="current.instance" :messages="chat">
+        <template #empty>
+          <p class="empty-log">
             <MessageSquare :size="23" />
             {{ current.kind === 'group' ? '选择 @ 成员，开始群聊' : '发送第一条消息，开始对话' }}
           </p>
-          <template v-for="(m, i) in chat" :key="m.id">
-            <div
-              v-if="i === 0 || localDay(chat[i - 1].time) !== localDay(m.time)"
-              class="date-line"
-            >
-              <span />
-              {{ date(m.time) }}
-              <span />
-            </div>
-            <article
-              :id="'msg-' + m.id"
-              class="message"
-              :class="{ mine: m.sender === model.userId }"
-            >
-              <Avatar :id="m.sender" :avatar="senderAvatar(m)" small />
-              <div class="msg-stack">
-                <div class="msg-meta">
-                  <b>{{ historicalName(m.sender, m.id) }}</b>
-                  <time>{{ time(m.time) }}</time>
-                  <CheckCheck v-if="m.sender === model.userId" :size="12" />
-                </div>
-                <div
-                  class="bubble"
-                  :class="{
-                    welcome: m.sender === model.guideId && m.segments[0]?.type === 'x_welcome',
-                  }"
-                  @contextmenu.prevent="actions(m)"
-                  @touchstart.passive="startPress($event, m)"
-                  @touchcancel="cancelPress"
-                  @touchend="endPress"
-                  @touchmove.passive="cancelPress"
-                >
-                  <em v-if="m.recalled">消息已撤回</em>
-                  <template v-for="(s, j) in m.segments" :key="j">
-                    <template v-if="s.type === 'x_welcome' && m.sender === model.guideId">
-                      <div class="welcome-cover">
-                        <div class="cover-label">
-                          <Radio :size="13" />
-                          ONEBOT v11
-                        </div>
-                        <h2>
-                          欢迎来到间信
-                          <span>。</span>
-                        </h2>
-                        <p>你的私人 Agent 工作区</p>
-                        <Topology />
+        </template>
+        <template #default="{ message: m, previous }">
+          <div v-if="!previous || localDay(previous.time) !== localDay(m.time)" class="date-line">
+            <span />
+            {{ date(m.time) }}
+            <span />
+          </div>
+          <article :id="'msg-' + m.id" class="message" :class="{ mine: m.sender === model.userId }">
+            <Avatar :id="m.sender" :avatar="senderAvatar(m)" small />
+            <div class="msg-stack">
+              <div class="msg-meta">
+                <b>{{ historicalName(m.sender, m.id) }}</b>
+                <time>{{ time(m.time) }}</time>
+                <CheckCheck v-if="m.sender === model.userId" :size="12" />
+              </div>
+              <div
+                class="bubble"
+                :class="{
+                  welcome: m.sender === model.guideId && m.segments[0]?.type === 'x_welcome',
+                }"
+                @contextmenu.prevent="actions(m)"
+                @touchstart.passive="startPress($event, m)"
+                @touchcancel="cancelPress"
+                @touchend="endPress"
+                @touchmove.passive="cancelPress"
+              >
+                <em v-if="m.recalled">消息已撤回</em>
+                <template v-for="(s, j) in m.segments" :key="j">
+                  <template v-if="s.type === 'x_welcome' && m.sender === model.guideId">
+                    <div class="welcome-cover">
+                      <div class="cover-label">
+                        <Radio :size="13" />
+                        ONEBOT v11
                       </div>
-                      <div class="welcome-body">
-                        <p>我是onebot助手。你可以先检查连接，再接入支持 OneBot v11 的 AI Agent。</p>
-                        <div class="quick-actions">
-                          <button @click="submit('检查服务器状态')" :disabled="disabled">
-                            <Activity :size="15" />
-                            检查连接
-                          </button>
-                          <button @click="openDialog('agent')">
-                            <PlugZap :size="15" />
-                            接入 Agent
-                            <ArrowUpRight :size="13" />
-                          </button>
-                        </div>
-                      </div>
-                    </template>
-                    <button
-                      v-else-if="s.type === 'reply'"
-                      class="quote-strip"
-                      title="定位原消息"
-                      @click="jumpTo(s.data.id)"
-                    >
-                      <Reply :size="15" />
-                      <span>{{ quoteText(s.data.id) }}</span>
-                    </button>
-                    <RichText v-else-if="s.type === 'text'" :text="s.data.text" @notice="notice" />
-                    <span v-else-if="s.type === 'at'" class="mention">
-                      @{{ historicalName(Number(s.data.qq), m.id) }}
-                    </span>
-                    <button
-                      v-else-if="s.type === 'image' && href(s.data.url || s.data.file)"
-                      class="thumbnail"
-                      aria-label="查看大图"
-                      @click="preview = href(s.data.url || s.data.file)"
-                    >
-                      <img
-                        class="chat-image"
-                        loading="lazy"
-                        :src="href(s.data.url || s.data.file)"
-                        alt="聊天图片"
-                        @load="!scrolledAway && scrollEnd()"
-                      />
-                    </button>
-                    <a
-                      v-else-if="
-                        ['file', 'video', 'record'].includes(s.type) &&
-                        href(s.data.url || s.data.file)
-                      "
-                      class="file-link"
-                      :href="href(s.data.url || s.data.file)"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      <FileText :size="17" />
-                      {{ s.data.name || '打开附件' }}
-                      <Download :size="14" />
-                    </a>
-                    <div v-else-if="s.type === 'x_approval'" class="approval">
-                      <strong>{{ s.data.title || '审批请求' }}</strong>
-                      <p>{{ s.data.description || s.data.prompt }}</p>
-                      <small v-if="s.data.decision">
-                        {{ s.data.decision === 'allow' ? '已允许' : '已拒绝' }}
-                      </small>
-                      <small
-                        v-else-if="
-                          retiredOwner(m.sender, m.id) || !current.members.includes(m.sender)
-                        "
-                      >
-                        发起方已离开会话
-                      </small>
-                      <div v-else class="quick-actions">
-                        <button @click="decide(m, j, 'allow')">允许</button>
-                        <button @click="decide(m, j, 'deny')">拒绝</button>
+                      <h2>
+                        欢迎来到间信
+                        <span>。</span>
+                      </h2>
+                      <p>你的私人 Agent 工作区</p>
+                      <Topology />
+                    </div>
+                    <div class="welcome-body">
+                      <p>我是onebot助手。你可以先检查连接，再接入支持 OneBot v11 的 AI Agent。</p>
+                      <div class="quick-actions">
+                        <button @click="submit('检查服务器状态')" :disabled="disabled">
+                          <Activity :size="15" />
+                          检查连接
+                        </button>
+                        <button @click="openDialog('agent')">
+                          <PlugZap :size="15" />
+                          接入 Agent
+                          <ArrowUpRight :size="13" />
+                        </button>
                       </div>
                     </div>
-                    <details v-else-if="s.type === 'forward'">
-                      <summary>合并转发 · {{ s.data.nodes?.length || 0 }} 条</summary>
-                      <div v-for="node in s.data.nodes" class="forward-node">
-                        <strong>{{ node.data?.name || node.data?.nickname || '转发消息' }}</strong>
-                        <p>
-                          {{
-                            Array.isArray(node.data?.content)
-                              ? node.data.content
-                                  .map((x) => x.data?.text || '[' + x.type + ']')
-                                  .join('')
-                              : node.data?.content || node.data?.id
-                          }}
-                        </p>
-                      </div>
-                    </details>
-                    <button v-else class="text-btn" @click="showJson(m)">
-                      {{
-                        s.type === 'reply' ? '引用消息 #' + s.data.id : '查看 ' + s.type + ' 消息段'
-                      }}
-                    </button>
                   </template>
-                </div>
+                  <button
+                    v-else-if="s.type === 'reply'"
+                    class="quote-strip"
+                    title="定位原消息"
+                    @click="jumpTo(s.data.id)"
+                  >
+                    <Reply :size="15" />
+                    <span>{{ quoteText(s.data.id) }}</span>
+                  </button>
+                  <RichText v-else-if="s.type === 'text'" :text="s.data.text" @notice="notice" />
+                  <span v-else-if="s.type === 'at'" class="mention">
+                    @{{ historicalName(Number(s.data.qq), m.id) }}
+                  </span>
+                  <button
+                    v-else-if="s.type === 'image' && href(s.data.url || s.data.file)"
+                    class="thumbnail"
+                    aria-label="查看大图"
+                    @click="preview = href(s.data.url || s.data.file)"
+                  >
+                    <img
+                      class="chat-image"
+                      loading="lazy"
+                      :src="href(s.data.url || s.data.file)"
+                      alt="聊天图片"
+                      decoding="async"
+                    />
+                  </button>
+                  <a
+                    v-else-if="
+                      ['file', 'video', 'record'].includes(s.type) &&
+                      href(s.data.url || s.data.file)
+                    "
+                    class="file-link"
+                    :href="href(s.data.url || s.data.file)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <FileText :size="17" />
+                    {{ s.data.name || '打开附件' }}
+                    <Download :size="14" />
+                  </a>
+                  <div v-else-if="s.type === 'x_approval'" class="approval">
+                    <strong>{{ s.data.title || '审批请求' }}</strong>
+                    <p>{{ s.data.description || s.data.prompt }}</p>
+                    <small v-if="s.data.decision">
+                      {{ s.data.decision === 'allow' ? '已允许' : '已拒绝' }}
+                    </small>
+                    <small
+                      v-else-if="
+                        retiredOwner(m.sender, m.id) || !current.members.includes(m.sender)
+                      "
+                    >
+                      发起方已离开会话
+                    </small>
+                    <div v-else class="quick-actions">
+                      <button @click="decide(m, j, 'allow')">允许</button>
+                      <button @click="decide(m, j, 'deny')">拒绝</button>
+                    </div>
+                  </div>
+                  <details v-else-if="s.type === 'forward'">
+                    <summary>合并转发 · {{ s.data.nodes?.length || 0 }} 条</summary>
+                    <div v-for="node in s.data.nodes" class="forward-node">
+                      <strong>{{ node.data?.name || node.data?.nickname || '转发消息' }}</strong>
+                      <p>
+                        {{
+                          Array.isArray(node.data?.content)
+                            ? node.data.content
+                                .map((x) => x.data?.text || '[' + x.type + ']')
+                                .join('')
+                            : node.data?.content || node.data?.id
+                        }}
+                      </p>
+                    </div>
+                  </details>
+                  <button v-else class="text-btn" @click="showJson(m)">
+                    {{
+                      s.type === 'reply' ? '引用消息 #' + s.data.id : '查看 ' + s.type + ' 消息段'
+                    }}
+                  </button>
+                </template>
               </div>
-              <button
-                class="msg-more icon"
-                title="查看原始 JSON"
-                aria-label="查看原始 JSON"
-                @click="showJson(m)"
-              >
-                <Braces :size="14" />
-              </button>
-            </article>
-          </template>
-        </div>
-      </div>
+            </div>
+            <button
+              class="msg-more icon"
+              title="查看原始 JSON"
+              aria-label="查看原始 JSON"
+              @click="showJson(m)"
+            >
+              <Braces :size="14" />
+            </button>
+          </article>
+        </template>
+      </ChatHistory>
       <div class="compose-area">
         <div class="composer">
           <div v-if="quoted" class="draft-quote">
@@ -847,7 +867,7 @@ onBeforeUnmount(() => {
               @click="submit()"
             >
               <SendHorizontal :size="16" />
-              发送
+              {{ slowSend ? '发送中' : '发送' }}
             </button>
           </div>
         </div>

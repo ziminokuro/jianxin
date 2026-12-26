@@ -1,6 +1,6 @@
 import http from 'node:http'
 import { timingSafeEqual, createHash } from 'node:crypto'
-import { statSync, existsSync, createReadStream } from 'node:fs'
+import { statSync, createReadStream } from 'node:fs'
 import { resolve, extname, sep } from 'node:path'
 import WebSocket, { WebSocketServer } from 'ws'
 import { ownerToken, bot, bots, GUIDE } from './store.mjs'
@@ -97,9 +97,17 @@ const server = http.createServer(async (req, res) => {
       dist,
       '.' + decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname),
     )
-    if (!file.startsWith(dist + sep) || !existsSync(file) || !statSync(file).isFile())
+    const stat = file.startsWith(dist + sep) && statSync(file, { throwIfNoEntry: false })
+    if (!stat || !stat.isFile())
       return sendJSON(res, 404, { error: '资源不存在，首次运行请先执行 npm run build' })
-    res.writeHead(200, { 'Content-Type': mime[extname(file)] || 'application/octet-stream' })
+    // Vite changes the URL when a chunk changes. Never pin the HTML or service worker.
+    const hashed = /^\/assets\/[^/]+-[\w-]{8}\.(?:js|css|woff2?|ttf|svg|png)$/.test(url.pathname)
+    res.writeHead(200, {
+      'Content-Type': mime[extname(file)] || 'application/octet-stream',
+      'Content-Length': stat.size,
+      'Cache-Control': hashed ? 'public, max-age=31536000, immutable' : 'no-cache',
+    })
+    if (req.method === 'HEAD') return res.end()
     createReadStream(file)
       .on('error', () => res.destroy())
       .pipe(res)
@@ -175,10 +183,10 @@ function connectGuide() {
   ws.on('message', (bytes) => {
     const e = JSON.parse(bytes)
     if (e.post_type !== 'message') return
-    const state = relay.state(),
-      q = e.raw_message
+    const q = e.raw_message
     let text
     if (/状态|在线|测试|ping|检查/i.test(q)) {
+      const state = relay.state()
       const live = state.bots.filter((b) => b.online && b.id !== GUIDE)
       text =
         '**onebot服务器运行正常。**\n\n这条回复已通过 OneBot v11 返回。当前有 ' +
